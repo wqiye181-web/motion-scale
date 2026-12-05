@@ -130,6 +130,8 @@ def main() -> None:
                 raise ValueError(f"Unsafe archive path: {info.filename}")
             output = args.destination / relative
             output.parent.mkdir(parents=True, exist_ok=True)
+            if output.exists() and output.stat().st_size == info.file_size:
+                continue
             with archive.open(info) as src, open(output, "wb") as dst:
                 shutil.copyfileobj(src, dst, length=1024 * 1024)
 
