@@ -178,6 +178,8 @@ class TrainConfig:
     num_bg_samples: int = 1000
     num_init_frames: int = 10
     num_init_samples: int = 40_000
+    initial_optim_iters: int = 1000
+    max_train_epochs: int | None = None
     bases_type: str = "scalable"
     num_motion_bases: int = 40
     num_fine_bases: int = 30

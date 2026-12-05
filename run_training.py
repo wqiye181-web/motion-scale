@@ -191,6 +191,8 @@ def main():
 
     # Apply schedule to trainer.
     num_epochs = prop_end_epochs[-1] + cfg.num_glob_epochs
+    if cfg.max_train_epochs is not None:
+        num_epochs = min(num_epochs, max(start_epoch, cfg.max_train_epochs))
     trainer.reset_opacity_every = prop_end_epochs[-1] + cfg.reset_opacity_epochs
     trainer.optim_cfg.stop_control_steps = prop_end_epochs[-1] + cfg.stop_control_epochs
 
@@ -318,6 +320,7 @@ def initialize_and_checkpoint_model(
         tracks_3d,
         Ks_init,
         w2cs_init,
+        num_iters=cfg.initial_optim_iters,
         gate_warmup_ratio=cfg.gate.warmup_ratio,
         gate_update_every=cfg.gate.update_every,
     )
