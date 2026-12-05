@@ -108,6 +108,8 @@ def main() -> None:
     parser.add_argument("--patterns", nargs="+", required=True)
     parser.add_argument("--shard-index", type=int, default=0)
     parser.add_argument("--shard-count", type=int, default=1)
+    parser.add_argument("--pair-target-stride", type=int)
+    parser.add_argument("--pair-window", type=int, default=20)
     args = parser.parse_args()
     if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
         raise ValueError("Invalid shard index/count")
@@ -117,11 +119,26 @@ def main() -> None:
     import zipfile
 
     with zipfile.ZipFile(reader) as archive:
+        def include_pair(info: zipfile.ZipInfo) -> bool:
+            if args.pair_target_stride is None:
+                return True
+            if "flow3d_preprocessed/2d_tracks/" not in info.filename:
+                return True
+            fields = Path(info.filename).stem.split("_")
+            if len(fields) != 4:
+                return False
+            query_idx, target_idx = int(fields[1]), int(fields[3])
+            return (
+                abs(target_idx - query_idx) <= args.pair_window
+                or target_idx % args.pair_target_stride == 0
+            )
+
         members = [
             info
             for info in archive.infolist()
             if not info.is_dir()
             and any(fnmatch.fnmatch(info.filename, pattern) for pattern in args.patterns)
+            and include_pair(info)
         ]
         if not members:
             raise RuntimeError("No files matched the requested patterns")

@@ -10,6 +10,7 @@ data:
   camera_type: "refined"
   use_median_filter: false
   num_targets_per_frame: 4
+  target_stride: 10
   load_from_cache: true
 
 gate:

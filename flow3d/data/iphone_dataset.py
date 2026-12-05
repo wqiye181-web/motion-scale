@@ -49,6 +49,7 @@ class iPhoneDataConfig:
     camera_type: Literal["original", "refined", "monst3r"] = "refined"
     use_median_filter: bool = False
     num_targets_per_frame: int = 4
+    target_stride: int = 1
     scene_norm_dict: tyro.conf.Suppress[SceneNormDict | None] = None
     load_from_cache: bool = False
     skip_load_imgs: bool = False
@@ -74,6 +75,7 @@ class iPhoneDataset(BaseDataset):
         camera_type: Literal["original", "refined", "monst3r"] = "refined",
         use_median_filter: bool = False,
         num_targets_per_frame: int = 1,
+        target_stride: int = 1,
         scene_norm_dict: SceneNormDict | None = None,
         load_from_cache: bool = False,
         skip_load_imgs: bool = False,
@@ -91,6 +93,7 @@ class iPhoneDataset(BaseDataset):
         self.camera_type = camera_type
         self.use_median_filter = use_median_filter
         self.num_targets_per_frame = num_targets_per_frame
+        self.target_stride = target_stride
         self.scene_norm_dict = scene_norm_dict
         self.load_from_cache = load_from_cache
         # MotionScale's progressive sampler expects this attribute on every
@@ -536,7 +539,7 @@ class iPhoneDataset(BaseDataset):
 
         # Load 2D tracks.
         raw_tracks_2d = []
-        candidate_frames = list(range(0, self.num_frames, step))
+        candidate_frames = list(range(start, end, step))
         num_sampled_frames = len(candidate_frames)
         for i in (
             tqdm(candidate_frames, desc="Loading 2D tracks", leave=False)
@@ -558,7 +561,7 @@ class iPhoneDataset(BaseDataset):
             else:
                 track_sels = np.arange(0, curr_num_samples)
             curr_tracks_2d = []
-            for j in range(0, self.num_frames, step):
+            for j in range(start, end, step):
                 if i == j:
                     target_tracks_2d = self.query_tracks_2d[i]
                 else:
@@ -578,12 +581,16 @@ class iPhoneDataset(BaseDataset):
         guru.info(f"{step=} {len(raw_tracks_2d)=} {raw_tracks_2d[0].shape=}")
 
         # Process 3D tracks.
-        inv_Ks = torch.linalg.inv(self.Ks)[::step]
-        c2ws = torch.linalg.inv(self.w2cs)[::step]
+        inv_Ks = torch.linalg.inv(self.Ks[start:end:step])
+        c2ws = torch.linalg.inv(self.w2cs[start:end:step])
         H, W = self.imgs.shape[1:3]
         filtered_tracks_3d, filtered_visibles, filtered_track_colors = [], [], []
         filtered_invisibles, filtered_confidences = [], []
-        masks = self.masks * self.valid_masks * (self.depths > 0)
+        masks = (
+            self.masks[start:end:step]
+            * self.valid_masks[start:end:step]
+            * (self.depths[start:end:step] > 0)
+        )
         masks = (masks > 0.5).float()
         for i, tracks_2d in enumerate(raw_tracks_2d):
             tracks_2d = tracks_2d.swapdims(0, 1)
@@ -596,7 +603,7 @@ class iPhoneDataset(BaseDataset):
             visibles, invisibles, confidences = parse_tapir_track_info(occs, dists)
             # Unproject 2D tracks to 3D.
             track_depths = F.grid_sample(
-                self.depths[::step, None],
+                self.depths[start:end:step, None],
                 normalize_coords(tracks_2d[..., None, :], H, W),
                 align_corners=True,
                 padding_mode="border",
@@ -615,7 +622,7 @@ class iPhoneDataset(BaseDataset):
             # Filter out out-of-mask tracks.
             is_in_masks = (
                 F.grid_sample(
-                    masks[::step, None],
+                    masks[:, None],
                     normalize_coords(tracks_2d[..., None, :], H, W),
                     align_corners=True,
                 ).squeeze()
@@ -665,10 +672,10 @@ class iPhoneDataset(BaseDataset):
                 cached_track_3d_path,
             )
         return (
-            filtered_tracks_3d[start:end],
-            filtered_visibles[start:end],
-            filtered_invisibles[start:end],
-            filtered_confidences[start:end],
+            filtered_tracks_3d,
+            filtered_visibles,
+            filtered_invisibles,
+            filtered_confidences,
             filtered_track_colors,
         )
 
@@ -914,10 +921,17 @@ class iPhoneDataset(BaseDataset):
             # (P, 2).
             data["query_tracks_2d"] = self.query_tracks_2d[index][:, :2]
             if target_inds is None:
-                num_target_frames = target_end - target_start
+                target_candidates = np.arange(
+                    target_start,
+                    target_end,
+                    max(1, self.target_stride),
+                )
+                if len(target_candidates) == 0:
+                    target_candidates = np.array([target_end - 1])
+                num_target_frames = len(target_candidates)
                 target_inds = torch.from_numpy(
                     np.random.choice(
-                        np.arange(target_start, target_end),
+                        target_candidates,
                         (self.num_targets_per_frame,),
                         replace=self.num_targets_per_frame >= num_target_frames,
                     )
