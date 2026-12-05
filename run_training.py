@@ -204,6 +204,7 @@ def main():
     )
 
     # Training steps
+    eval_logs = {}
     for epoch in (pbar := tqdm(range(start_epoch, num_epochs), initial=start_epoch, total=num_epochs)):
         trainer.set_epoch(epoch)
         trainer.update_pose_grad()
@@ -272,7 +273,7 @@ def main():
         "Is_Clean": is_clean,
     }
     metrics_dict = {f"eval/{k}": v for k, v in eval_logs.items() if "psnr" in k}
-    final_metrics = validator.get_metrics()
+    final_metrics = validator.get_metrics() if validator is not None else {}
     metrics_dict.update({f"summary/{k}":v for k, v in final_metrics.items() if "psnr" in k})
     trainer.log_hparams(hparam_dict, metrics_dict)
 
