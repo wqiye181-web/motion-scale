@@ -903,6 +903,10 @@ class iPhoneDataset(BaseDataset):
             
             # (H, W).
             data["depths"] = self.depths[index]
+            data["fg_masks"] = self.masks[index]
+            data["depth_masks"] = (
+                self.valid_masks[index] * (self.depths[index] > 0)
+            ).float()
             # (P, 2).
             data["query_tracks_2d"] = self.query_tracks_2d[index][:, :2]
             num_target_frames = target_end - target_start
@@ -959,6 +963,18 @@ class iPhoneDataset(BaseDataset):
                 align_corners=True,
                 padding_mode="border",
             )[:, 0, :, 0]
+            target_depth_masks = (
+                self.valid_masks[target_inds] * (self.depths[target_inds] > 0)
+            ).float()
+            data["target_track_masks"] = F.grid_sample(
+                target_depth_masks[:, None],
+                normalize_coords(
+                    target_tracks_2d[..., None, :2],
+                    self.imgs.shape[1],
+                    self.imgs.shape[2],
+                ),
+                align_corners=True,
+            )[:, 0, :, 0] > 0.5
         else:
             # (H, W).
             data["covisible_masks"] = self.covisible_masks[index]
