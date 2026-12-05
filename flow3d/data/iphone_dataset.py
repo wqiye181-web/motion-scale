@@ -863,9 +863,14 @@ class iPhoneDataset(BaseDataset):
     def get_video_dataset(self) -> Dataset:
         return iPhoneDatasetVideoView(self)
 
-    def __getitem__(self, index: int):
-        if self.training:
-            index = np.random.randint(0, self.num_frames)
+    def __getitem__(self, index):
+        if isinstance(index, int):
+            index, target_start, target_end = index, 0, self.num_frames
+        elif isinstance(index, tuple) and len(index) == 3:
+            index, target_start, target_end = index
+        else:
+            raise ValueError(f"index {index} is not supported.")
+
         data = {
             # ().
             "frame_names": self.frame_names[index],
@@ -893,9 +898,12 @@ class iPhoneDataset(BaseDataset):
             data["depths"] = self.depths[index]
             # (P, 2).
             data["query_tracks_2d"] = self.query_tracks_2d[index][:, :2]
+            num_target_frames = target_end - target_start
             target_inds = torch.from_numpy(
                 np.random.choice(
-                    self.num_frames, (self.num_targets_per_frame,), replace=False
+                    np.arange(target_start, target_end),
+                    (self.num_targets_per_frame,),
+                    replace=self.num_targets_per_frame >= num_target_frames,
                 )
             )
             # (N, P, 4).
