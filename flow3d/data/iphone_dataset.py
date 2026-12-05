@@ -499,7 +499,13 @@ class iPhoneDataset(BaseDataset):
     #     return self.sam_features, self.sam_original_size, self.sam_input_size
 
     def get_tracks_3d(
-        self, num_samples: int, step: int = 1, show_pbar: bool = True, **kwargs
+        self,
+        num_samples: int,
+        step: int = 1,
+        show_pbar: bool = True,
+        start: int = 0,
+        end: int = -1,
+        **kwargs,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Get 3D tracks from the dataset.
 
@@ -513,10 +519,11 @@ class iPhoneDataset(BaseDataset):
         assert (
             self.split == "train"
         ), "fetch_tracks_3d is only available for the training split."
+        if end == -1:
+            end = self.num_frames
         cached_track_3d_path = osp.join(self.cache_dir, f"tracks_3d_{num_samples}.pth")
         if osp.exists(cached_track_3d_path) and step == 1 and self.load_from_cache:
             print("loading cached 3d tracks data...")
-            start, end = self.start, self.end
             cached_track_3d_data = torch.load(cached_track_3d_path)
             tracks_3d, visibles, invisibles, confidences, track_colors = (
                 cached_track_3d_data["tracks_3d"][:, start:end],
@@ -646,7 +653,7 @@ class iPhoneDataset(BaseDataset):
         filtered_invisibles = torch.cat(filtered_invisibles, dim=1).swapdims(0, 1)
         filtered_confidences = torch.cat(filtered_confidences, dim=1).swapdims(0, 1)
         filtered_track_colors = torch.cat(filtered_track_colors, dim=0)
-        if step == 1:
+        if step == 1 and start == 0 and end == self.num_frames:
             torch.save(
                 {
                     "tracks_3d": filtered_tracks_3d,
@@ -658,10 +665,10 @@ class iPhoneDataset(BaseDataset):
                 cached_track_3d_path,
             )
         return (
-            filtered_tracks_3d,
-            filtered_visibles,
-            filtered_invisibles,
-            filtered_confidences,
+            filtered_tracks_3d[start:end],
+            filtered_visibles[start:end],
+            filtered_invisibles[start:end],
+            filtered_confidences[start:end],
             filtered_track_colors,
         )
 
