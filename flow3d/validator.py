@@ -165,6 +165,13 @@ class Validator:
             batch = to_device(batch, self.device)
             frame_name = batch["frame_names"][0]
             t = batch["ts"][0]
+            if t < 0 or t >= self.model.num_frames:
+                raise ValueError(
+                    "Validation timestamp "
+                    f"{int(t)} is outside the optimized motion range "
+                    f"[0, {self.model.num_frames}). Complete the progressive "
+                    "training schedule before running official NVS evaluation."
+                )
             # (1, 4, 4).
             w2c = batch["w2cs"]
             # (1, 3, 3).

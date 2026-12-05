@@ -871,8 +871,12 @@ class iPhoneDataset(BaseDataset):
         return iPhoneDatasetVideoView(self)
 
     def __getitem__(self, index):
+        target_inds = None
         if isinstance(index, int):
             index, target_start, target_end = index, 0, self.num_frames
+        elif isinstance(index, tuple) and len(index) == 2:
+            index, target_inds = index
+            target_inds = torch.as_tensor(target_inds, dtype=torch.long)
         elif isinstance(index, tuple) and len(index) == 3:
             index, target_start, target_end = index
         else:
@@ -909,14 +913,15 @@ class iPhoneDataset(BaseDataset):
             ).float()
             # (P, 2).
             data["query_tracks_2d"] = self.query_tracks_2d[index][:, :2]
-            num_target_frames = target_end - target_start
-            target_inds = torch.from_numpy(
-                np.random.choice(
-                    np.arange(target_start, target_end),
-                    (self.num_targets_per_frame,),
-                    replace=self.num_targets_per_frame >= num_target_frames,
+            if target_inds is None:
+                num_target_frames = target_end - target_start
+                target_inds = torch.from_numpy(
+                    np.random.choice(
+                        np.arange(target_start, target_end),
+                        (self.num_targets_per_frame,),
+                        replace=self.num_targets_per_frame >= num_target_frames,
+                    )
                 )
-            )
             # (N, P, 4).
             target_tracks_2d = torch.stack(
                 [
