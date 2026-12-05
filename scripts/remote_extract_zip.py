@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import fnmatch
 import io
+import math
 import shutil
 from collections import OrderedDict
 from pathlib import Path
@@ -105,7 +106,11 @@ def main() -> None:
     parser.add_argument("--url", required=True)
     parser.add_argument("--destination", type=Path, required=True)
     parser.add_argument("--patterns", nargs="+", required=True)
+    parser.add_argument("--shard-index", type=int, default=0)
+    parser.add_argument("--shard-count", type=int, default=1)
     args = parser.parse_args()
+    if args.shard_count < 1 or not 0 <= args.shard_index < args.shard_count:
+        raise ValueError("Invalid shard index/count")
 
     args.destination.mkdir(parents=True, exist_ok=True)
     reader = HTTPRangeReader(args.url)
@@ -123,6 +128,10 @@ def main() -> None:
         # The central directory is not guaranteed to follow local header order.
         # Sorting minimizes repeated range downloads on large archives.
         members.sort(key=lambda info: info.header_offset)
+        if args.shard_count > 1:
+            shard_size = math.ceil(len(members) / args.shard_count)
+            start = args.shard_index * shard_size
+            members = members[start : start + shard_size]
         print(f"selected {len(members)} files from {len(archive.infolist())} entries")
         for info in tqdm(members, desc="extracting remote ZIP"):
             relative = Path(info.filename)
