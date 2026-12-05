@@ -347,11 +347,10 @@ class ScalableMotionBases(nn.Module):
                 f"Expected weights with shape {tuple(values.shape)}, got {tuple(weights.shape)}."
             )
         weighted = values * weights
-        repeated_ids = cluster_ids.repeat_interleave(values.shape[1])
         sums = weighted.new_zeros(num_clusters, values.shape[1])
         denominators = weights.new_zeros(num_clusters, values.shape[1])
-        sums.index_add_(0, repeated_ids, weighted.reshape(-1))
-        denominators.index_add_(0, repeated_ids, weights.reshape(-1))
+        sums.index_add_(0, cluster_ids, weighted)
+        denominators.index_add_(0, cluster_ids, weights)
         return sums, denominators
 
     @torch.no_grad()
