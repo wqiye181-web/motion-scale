@@ -507,6 +507,8 @@ def init_motion_params_with_procrustes(
     num_fine_bases: int = 5,
     coefs_type: str = "squared",
     coefs_sigma: float = 0.6,
+    enable_motion_gate: bool = False,
+    gate_temperature: float = 1.0,
     vis: bool = False,
     port: int | None = None,
 ) -> tuple[MotionBases, torch.Tensor, TrackObservations]:
@@ -705,12 +707,23 @@ def init_motion_params_with_procrustes(
 
         fine_rots = id_rot.reshape(1, 1, 1, rot_dim).repeat(num_bases, num_fine_bases, num_frames, 1)
         fine_ts = torch.zeros(num_bases, num_fine_bases, num_frames, 3, device=device)
+        gate_args = {}
+        if enable_motion_gate:
+            gate_args = {
+                "gate_thresholds": torch.zeros(num_bases, device=device),
+                "gate_log_temperature": torch.full(
+                    (num_bases,),
+                    np.log(max(gate_temperature, 1e-6)),
+                    device=device,
+                ),
+            }
         bases = ScalableMotionBases(
             centers=base_centers,
             rots=init_rots,
             transls=t_local,
             fine_rots=fine_rots,
             fine_transls=fine_ts,
+            **gate_args,
         )
     else:
         raise NotImplementedError
@@ -747,6 +760,7 @@ def init_motion_params_for_split(
     cluster_method: str = "kmeans",
     coefs_type: str = "squared",
     coefs_sigma: float = 0.6,
+    gate_parent_ids: torch.Tensor | None = None,
 ):
     """
     Initializes motion parameters when splitting clusters.
@@ -869,12 +883,23 @@ def init_motion_params_for_split(
         fine_rots[i] = delta_B[..., :6] + id_rot.view(1, 1, 6)
         fine_ts[i] = delta_B[..., 6:]
 
+    gate_args = {}
+    if getattr(model.motion_bases, "gate_enabled", False):
+        if gate_parent_ids is None:
+            raise ValueError("gate_parent_ids is required when MC-LBG is enabled.")
+        gate_parent_ids = gate_parent_ids.to(device=device, dtype=torch.long)
+        gate_args = {
+            "gate_thresholds": model.motion_bases.params["gate_thresholds"].detach()[gate_parent_ids].clone(),
+            "gate_log_temperature": model.motion_bases.params["gate_log_temperature"].detach()[gate_parent_ids].clone(),
+        }
+
     new_bases = ScalableMotionBases(
         centers=new_centers,
         rots=coarse_rots,
         transls=coarse_ts,
         fine_rots=fine_rots,
         fine_transls=fine_ts,
+        **gate_args,
     )
 
     return new_bases, new_coefs
@@ -1008,6 +1033,9 @@ def run_motion_optim(
     # optimizer
     optimizers = trainer.optimizers
     scheduler = trainer.scheduler
+    gate_enabled = getattr(bases, "gate_enabled", False)
+    if gate_enabled:
+        bases.set_gate_active(False)
 
     # freeze fine trans first
     trainer.model.motion_bases.params["fine_rots"].requires_grad_(False)
@@ -1018,6 +1046,8 @@ def run_motion_optim(
         if i == num_iters // 2:
             trainer.model.motion_bases.params["fine_rots"].requires_grad_(True)
             trainer.model.motion_bases.params["fine_transls"].requires_grad_(True)
+            if gate_enabled:
+                bases.set_gate_active(True)
 
         # motion loss from old frames
         loss1, stats1, _, _ = trainer.compute_motion_losses(batch, fg_only=fg_only)
@@ -1057,6 +1087,8 @@ def run_motion_optim(
 
     trainer.model.motion_bases.params["fine_rots"].requires_grad_(True)
     trainer.model.motion_bases.params["fine_transls"].requires_grad_(True)
+    if gate_enabled:
+        bases.set_gate_active(True)
 
 def run_initial_optim(
     fg: GaussianParams,
@@ -1066,6 +1098,8 @@ def run_initial_optim(
     w2cs: torch.Tensor,
     num_iters: int = 1000,
     use_depth_range_loss: bool = False,
+    gate_warmup_ratio: float = 0.5,
+    gate_update_every: int = 10,
 ):
     """
     :param motion_rots: [num_bases, num_frames, 4|6]
@@ -1087,6 +1121,13 @@ def run_initial_optim(
             {"params": bases.params["fine_rots"], "lr": 1e-2},
             {"params": bases.params["fine_transls"], "lr": 3e-2},
         ]
+        if bases.gate_enabled:
+            params_list.extend(
+                [
+                    {"params": bases.params["gate_thresholds"], "lr": 1e-4},
+                    {"params": bases.params["gate_log_temperature"], "lr": 1e-4},
+                ]
+            )
     else:
         raise ValueError(f"Bases must be a MotionBases or ScalableMotionBases, but got {bases}")
     params_list.extend([
@@ -1101,6 +1142,17 @@ def run_initial_optim(
     G = fg.params.means.shape[0]
     num_frames = bases.num_frames
     device = bases.params["rots"].device
+    gate_enabled = getattr(bases, "gate_enabled", False)
+    if gate_enabled:
+        bases.initialize_gate_from_observations(
+            fg.params["means"].detach(),
+            tracks_3d.xyz.detach(),
+            tracks_3d.visibles.detach(),
+            tracks_3d.confidences.detach(),
+            fg.get_cluster_ids().detach(),
+        )
+        bases.set_gate_active(False)
+    gate_unlock_iter = int(num_iters * gate_warmup_ratio)
 
     w_smooth_func = lambda i, min_v, max_v, th: (
         min_v if i <= th else (max_v - min_v) * (i - th) / (num_iters - th) + min_v
@@ -1130,6 +1182,16 @@ def run_initial_optim(
 
     pbar = tqdm(range(0, num_iters))
     for i in pbar:
+        if gate_enabled and i == gate_unlock_iter:
+            bases.set_gate_active(True)
+        if gate_enabled and i % max(gate_update_every, 1) == 0:
+            bases.update_gate_complexity_from_observations(
+                fg.params["means"].detach(),
+                tracks_3d.xyz.detach(),
+                tracks_3d.visibles.detach(),
+                tracks_3d.confidences.detach(),
+                fg.get_cluster_ids().detach(),
+            )
         # if i == num_iters // 2:
         #     bases.params["fine_rots"].requires_grad_(True)
         #     bases.params["fine_transls"].requires_grad_(True)
@@ -1254,6 +1316,8 @@ def run_initial_optim(
             f"{loss_coarse_align.item():.3f} "
             # f"{z_accel_loss.item():.3f} "
         )
+    if gate_enabled:
+        bases.set_gate_active(True)
 
 
 def random_quats(N: int) -> torch.Tensor:

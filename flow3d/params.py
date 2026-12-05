@@ -238,7 +238,16 @@ class GaussianParams(nn.Module):
 
 
 class ScalableMotionBases(nn.Module):
-    def __init__(self, centers, rots, transls, fine_rots, fine_transls):
+    def __init__(
+        self,
+        centers,
+        rots,
+        transls,
+        fine_rots,
+        fine_transls,
+        gate_thresholds: torch.Tensor | None = None,
+        gate_log_temperature: torch.Tensor | None = None,
+    ):
         """
         :param centers: (C, 3) initial positions of cluster centers
         :param rots: (C, T, 6) coarse rotation bases per cluster
@@ -248,15 +257,45 @@ class ScalableMotionBases(nn.Module):
         """
         super().__init__()
         assert self.check_sizes(centers, rots, transls, fine_rots, fine_transls)
-        self.params = nn.ParameterDict(
-            {
-                "centers": nn.Parameter(centers),           # (C, 3)
-                "rots": nn.Parameter(rots),                 # (C, T, 6)
-                "transls": nn.Parameter(transls),           # (C, T, 3)
-                "fine_rots": nn.Parameter(fine_rots),       # (C, F, T, 6)
-                "fine_transls": nn.Parameter(fine_transls), # (C, F, T, 3)
-            }
-        )
+        params = {
+            "centers": nn.Parameter(centers),           # (C, 3)
+            "rots": nn.Parameter(rots),                 # (C, T, 6)
+            "transls": nn.Parameter(transls),           # (C, T, 3)
+            "fine_rots": nn.Parameter(fine_rots),       # (C, F, T, 6)
+            "fine_transls": nn.Parameter(fine_transls), # (C, F, T, 3)
+        }
+        self.gate_enabled = gate_thresholds is not None or gate_log_temperature is not None
+        if self.gate_enabled:
+            num_clusters = centers.shape[0]
+            if gate_thresholds is None:
+                gate_thresholds = centers.new_zeros(num_clusters)
+            if gate_log_temperature is None:
+                gate_log_temperature = centers.new_zeros(num_clusters)
+            assert gate_thresholds.shape == (num_clusters,)
+            assert gate_log_temperature.shape == (num_clusters,)
+            params["gate_thresholds"] = nn.Parameter(gate_thresholds)
+            params["gate_log_temperature"] = nn.Parameter(gate_log_temperature)
+
+        self.params = nn.ParameterDict(params)
+        if self.gate_enabled:
+            num_clusters, num_frames = rots.shape[:2]
+            self.register_buffer(
+                "gate_complexity",
+                rots.new_zeros(num_clusters, num_frames),
+            )
+            self.register_buffer(
+                "gate_initialized",
+                torch.zeros(num_clusters, dtype=torch.bool, device=rots.device),
+            )
+            self.register_buffer(
+                "gate_active",
+                torch.tensor(True, dtype=torch.bool, device=rots.device),
+            )
+            self.register_buffer(
+                "_identity_rot_6d",
+                rots.new_tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+                persistent=False,
+            )
 
     def check_sizes(self, centers, rots, transls, fine_rots, fine_transls) -> bool:
         check_num_clusters = (centers.shape[0] == rots.shape[0] == transls.shape[0] == fine_rots.shape[0] == fine_transls.shape[0])
@@ -276,12 +315,227 @@ class ScalableMotionBases(nn.Module):
     def num_fine_bases(self):
         return self.params["fine_rots"].shape[1]
 
+    def set_gate_active(self, active: bool):
+        if self.gate_enabled:
+            self.gate_active.fill_(active)
+
+    def get_gate_values(self, ts: torch.Tensor, active_only: bool = True) -> torch.Tensor:
+        """Return MC-LBG gates with shape (C, len(ts))."""
+        if not self.gate_enabled:
+            raise RuntimeError("MC-LBG is not enabled for these motion bases.")
+        complexity = self.gate_complexity[:, ts]
+        threshold = self.params["gate_thresholds"][:, None]
+        log_temperature = self.params["gate_log_temperature"].clamp(-6.0, 4.0)
+        temperature = torch.exp(log_temperature)[:, None]
+        gates = torch.sigmoid(temperature * (complexity - threshold))
+        if active_only and not bool(self.gate_active.item()):
+            gates = torch.zeros_like(gates)
+        return gates
+
+    @staticmethod
+    def _cluster_reduce(
+        values: torch.Tensor,
+        weights: torch.Tensor,
+        cluster_ids: torch.Tensor,
+        num_clusters: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Weighted per-cluster reduction for values with shape (G, T)."""
+        if values.ndim != 2:
+            raise ValueError(f"Expected values with shape (G, T), got {tuple(values.shape)}.")
+        if weights.shape != values.shape:
+            raise ValueError(
+                f"Expected weights with shape {tuple(values.shape)}, got {tuple(weights.shape)}."
+            )
+        weighted = values * weights
+        repeated_ids = cluster_ids.repeat_interleave(values.shape[1])
+        sums = weighted.new_zeros(num_clusters, values.shape[1])
+        denominators = weights.new_zeros(num_clusters, values.shape[1])
+        sums.index_add_(0, repeated_ids, weighted.reshape(-1))
+        denominators.index_add_(0, repeated_ids, weights.reshape(-1))
+        return sums, denominators
+
+    @torch.no_grad()
+    def initialize_gate_from_observations(
+        self,
+        fg_means: torch.Tensor,
+        observed_xyz: torch.Tensor,
+        visibles: torch.Tensor,
+        confidences: torch.Tensor,
+        cluster_ids: torch.Tensor,
+    ):
+        """
+        Initialize tau_k from the temporal median of the rigid-fitting residual.
+
+        observed_xyz must be aligned with fg_means, i.e. one 3D track per foreground
+        Gaussian. This is true during MotionScale's Procrustes initialization.
+        """
+        if not self.gate_enabled:
+            return
+        expected_shape = (fg_means.shape[0], self.num_frames, 3)
+        if observed_xyz.shape != expected_shape:
+            raise ValueError(
+                "MC-LBG initialization requires one observed 3D track per foreground "
+                f"Gaussian; got {tuple(observed_xyz.shape)} and {tuple(fg_means.shape)}."
+            )
+
+        ts = torch.arange(self.num_frames, device=fg_means.device)
+        coarse_transforms = self.compute_transforms_coarse(ts, cluster_ids)
+        rigid_positions = torch.einsum(
+            "pnij,pj->pni",
+            coarse_transforms,
+            F.pad(fg_means, (0, 1), value=1.0),
+        )
+        squared_residual = (observed_xyz - rigid_positions).pow(2).sum(dim=-1)
+        weights = visibles.to(squared_residual.dtype) * confidences.to(squared_residual.dtype)
+        residual_sum, weight_sum = self._cluster_reduce(
+            squared_residual,
+            weights,
+            cluster_ids,
+            self.num_clusters,
+        )
+        complexity = residual_sum / weight_sum.clamp_min(1e-8)
+        valid = weight_sum > 0
+
+        thresholds = self.params["gate_thresholds"].new_zeros(self.num_clusters)
+        global_values = complexity[valid]
+        global_threshold = (
+            global_values.median()
+            if global_values.numel() > 0
+            else complexity.new_zeros(())
+        )
+        for cluster_id in range(self.num_clusters):
+            cluster_values = complexity[cluster_id, valid[cluster_id]]
+            thresholds[cluster_id] = (
+                cluster_values.median()
+                if cluster_values.numel() > 0
+                else global_threshold
+            )
+
+        self.params["gate_thresholds"].data.copy_(thresholds)
+        self.gate_complexity.copy_(complexity)
+        self.gate_initialized.fill_(True)
+
+    @torch.no_grad()
+    def update_gate_complexity_from_observations(
+        self,
+        fg_means: torch.Tensor,
+        observed_xyz: torch.Tensor,
+        visibles: torch.Tensor,
+        confidences: torch.Tensor,
+        cluster_ids: torch.Tensor,
+        momentum: float = 0.0,
+    ):
+        """Update C_k^t from observed 3D tracks when their Gaussian association is known."""
+        if not self.gate_enabled:
+            return
+        ts = torch.arange(self.num_frames, device=fg_means.device)
+        coarse_transforms = self.compute_transforms_coarse(ts, cluster_ids)
+        rigid_positions = torch.einsum(
+            "pnij,pj->pni",
+            coarse_transforms,
+            F.pad(fg_means, (0, 1), value=1.0),
+        )
+        squared_residual = (observed_xyz - rigid_positions).pow(2).sum(dim=-1)
+        weights = visibles.to(squared_residual.dtype) * confidences.to(squared_residual.dtype)
+        residual_sum, weight_sum = self._cluster_reduce(
+            squared_residual,
+            weights,
+            cluster_ids,
+            self.num_clusters,
+        )
+        measured = residual_sum / weight_sum.clamp_min(1e-8)
+        observed = weight_sum > 0
+        updated = momentum * self.gate_complexity + (1.0 - momentum) * measured
+        self.gate_complexity.copy_(
+            torch.where(observed, updated, self.gate_complexity)
+        )
+
+    @torch.no_grad()
+    def update_gate_complexity_from_poses(
+        self,
+        full_positions: torch.Tensor,
+        ts: torch.Tensor,
+        fg_means: torch.Tensor,
+        coefs: torch.Tensor,
+        cluster_ids: torch.Tensor,
+        momentum: float = 0.0,
+    ):
+        """
+        Update temporal complexity from the ungated coarse-to-fine deformation.
+
+        Training batches expose camera-space tracks but not a one-to-one 3D target
+        for every Gaussian. In that case the ungated local-basis deviation is used
+        as a dense proxy for C_k^t. Initialization still uses observed 3D tracks.
+        """
+        if not self.gate_enabled:
+            return
+        ungated_transforms = self.compute_transforms(
+            ts,
+            coefs,
+            cluster_ids,
+            apply_motion_gate=False,
+        )
+        ungated_positions = torch.einsum(
+            "pnij,pj->pni",
+            ungated_transforms,
+            F.pad(fg_means, (0, 1), value=1.0),
+        )
+        if full_positions.shape != ungated_positions.shape:
+            raise ValueError(
+                f"Expected full positions {tuple(ungated_positions.shape)}, "
+                f"got {tuple(full_positions.shape)}."
+            )
+        squared_deviation = (full_positions - ungated_positions).pow(2).sum(dim=-1)
+        deviation_sum, denominators = self._cluster_reduce(
+            squared_deviation,
+            torch.ones_like(squared_deviation),
+            cluster_ids,
+            self.num_clusters,
+        )
+        measured = deviation_sum / denominators.clamp_min(1e-8)
+
+        unique_ts, inverse = torch.unique(ts, sorted=True, return_inverse=True)
+        collapsed_sum = measured.new_zeros(self.num_clusters, unique_ts.shape[0])
+        counts = measured.new_zeros(unique_ts.shape[0])
+        collapsed_sum.index_add_(1, inverse, measured)
+        counts.index_add_(0, inverse, torch.ones_like(inverse, dtype=measured.dtype))
+        collapsed = collapsed_sum / counts.clamp_min(1.0)[None, :]
+
+        previous = self.gate_complexity[:, unique_ts]
+        self.gate_complexity[:, unique_ts] = (
+            momentum * previous + (1.0 - momentum) * collapsed
+        )
+
+    def gate_sparsity_loss(self, ts: torch.Tensor) -> torch.Tensor:
+        if not self.gate_enabled:
+            return self.params["rots"].new_zeros(())
+        return self.get_gate_values(ts, active_only=False).mean()
+
     @staticmethod
     def init_from_state_dict(state_dict, prefix="params."):
         param_keys = ["centers", "rots", "transls", "fine_rots", "fine_transls"]
         assert all(f"{prefix}{k}" in state_dict for k in param_keys)
         args = {k: state_dict[f"{prefix}{k}"] for k in param_keys}
+        for k in ["gate_thresholds", "gate_log_temperature"]:
+            if f"{prefix}{k}" in state_dict:
+                args[k] = state_dict[f"{prefix}{k}"]
         return ScalableMotionBases(**args)
+
+    def load_gate_state(self, state_dict, prefix):
+        """Restore derived MC-LBG buffers when loading a SceneModel checkpoint."""
+        if not self.gate_enabled:
+            return
+        for name in ["gate_complexity", "gate_initialized", "gate_active"]:
+            key = f"{prefix}{name}"
+            if key in state_dict:
+                current = getattr(self, name)
+                value = state_dict[key].to(device=current.device, dtype=current.dtype)
+                if value.shape != current.shape:
+                    raise ValueError(
+                        f"Checkpoint gate buffer {key} has shape {tuple(value.shape)}, "
+                        f"expected {tuple(current.shape)}."
+                    )
+                current.copy_(value)
 
     def dup_bases(self, should_dup):
         """
@@ -293,6 +547,13 @@ class ScalableMotionBases(nn.Module):
             x_new = nn.Parameter(torch.cat([x, x_dup], dim=0))
             updated_params[name] = x_new
             self.params.update({name: x_new})
+        if self.gate_enabled:
+            self.gate_complexity = torch.cat(
+                [self.gate_complexity, self.gate_complexity[should_dup]], dim=0
+            )
+            self.gate_initialized = torch.cat(
+                [self.gate_initialized, self.gate_initialized[should_dup]], dim=0
+            )
         return updated_params
 
     def add_bases(self, new_bases):
@@ -305,6 +566,13 @@ class ScalableMotionBases(nn.Module):
             x_new = nn.Parameter(torch.cat([x, new_bases.params[name].to(device)], dim=0))  # cat along the cluster dim
             updated_params[name] = x_new
             self.params.update({name: x_new})
+        if self.gate_enabled:
+            self.gate_complexity = torch.cat(
+                [self.gate_complexity, new_bases.gate_complexity.to(device)], dim=0
+            )
+            self.gate_initialized = torch.cat(
+                [self.gate_initialized, new_bases.gate_initialized.to(device)], dim=0
+            )
 
         return updated_params
 
@@ -317,6 +585,9 @@ class ScalableMotionBases(nn.Module):
             x_new = nn.Parameter(x[~should_cull])
             updated_params[name] = x_new
             self.params.update({name: x_new})
+        if self.gate_enabled:
+            self.gate_complexity = self.gate_complexity[~should_cull]
+            self.gate_initialized = self.gate_initialized[~should_cull]
         return updated_params
 
     def add_new_frames(self, new_bases):
@@ -326,12 +597,21 @@ class ScalableMotionBases(nn.Module):
         updated_params = {}
         device = self.params["rots"].device
         for name, x in self.params.items():
-            if name == "centers":
+            if name in ("centers", "gate_thresholds", "gate_log_temperature"):
                 continue
             x_new = nn.Parameter(torch.cat([x, new_bases.params[name].to(device)], dim=-2))
             updated_params[name] = x_new
             # self.params[name] = x_new
             self.params.update({name: x_new})  # this should be safer
+        if self.gate_enabled:
+            last_complexity = self.gate_complexity[:, -1:]
+            self.gate_complexity = torch.cat(
+                [
+                    self.gate_complexity,
+                    last_complexity.expand(-1, new_bases.num_frames),
+                ],
+                dim=1,
+            )
 
         return updated_params
 
@@ -380,7 +660,13 @@ class ScalableMotionBases(nn.Module):
         return torch.cat([coarse_rotmats[cluster_ids], transls_eff[cluster_ids].unsqueeze(-1)], dim=-1)
 
 
-    def compute_transforms(self, ts: torch.Tensor, coefs: torch.Tensor, cluster_ids: torch.Tensor) -> torch.Tensor:
+    def compute_transforms(
+        self,
+        ts: torch.Tensor,
+        coefs: torch.Tensor,
+        cluster_ids: torch.Tensor,
+        apply_motion_gate: bool = True,
+    ) -> torch.Tensor:
         """
         Compute the 3x4 transformation matrix via coarse-to-fine transforms.
 
@@ -402,6 +688,18 @@ class ScalableMotionBases(nn.Module):
         # Fine transformation
         fine_transls = self.params["fine_transls"][:, :, ts]  # (C, F, B, 3)
         fine_rots = self.params["fine_rots"][:, :, ts]  # (C, F, B, 6)
+
+        # MC-LBG interpolates each local basis toward identity before the
+        # existing weighted basis composition. This keeps the original
+        # coefficient normalization intact and makes g=0 exactly rigid.
+        if self.gate_enabled and apply_motion_gate:
+            gates = self.get_gate_values(ts)  # (C, B)
+            gate_rot = gates[:, None, :, None]
+            gate_transl = gates[:, None, :, None]
+            fine_rots = self._identity_rot_6d + gate_rot * (
+                fine_rots - self._identity_rot_6d
+            )
+            fine_transls = gate_transl * fine_transls
 
         # Combine fine and coarse rotations
         # x_total = R_coarse * (R_fine * (x - center) + T_fine) + T_coarse + center

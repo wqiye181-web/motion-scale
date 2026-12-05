@@ -123,6 +123,7 @@ def main():
         cfg.lr,
         cfg.loss,
         cfg.optim,
+        gate_cfg=cfg.gate,
         work_dir=cfg.work_dir,
         port=cfg.port,
         checkpoint_every=cfg.optim.checkpoint_every_steps,
@@ -300,6 +301,8 @@ def initialize_and_checkpoint_model(
         cluster_init_type=cfg.cluster_init_type,
         coefs_type=cfg.optim.coefs_type,
         coefs_sigma=cfg.optim.coefs_sigma,
+        enable_motion_gate=cfg.gate.enabled,
+        gate_temperature=cfg.gate.temperature,
         vis=vis,
         port=port,
     )
@@ -309,7 +312,15 @@ def initialize_and_checkpoint_model(
     Ks = train_dataset.get_Ks().to(device)
     w2cs = train_dataset.get_w2cs().to(device)
     Ks_init, w2cs_init = Ks[:init_t], w2cs[:init_t]
-    run_initial_optim(fg_params, motion_bases, tracks_3d, Ks_init, w2cs_init)
+    run_initial_optim(
+        fg_params,
+        motion_bases,
+        tracks_3d,
+        Ks_init,
+        w2cs_init,
+        gate_warmup_ratio=cfg.gate.warmup_ratio,
+        gate_update_every=cfg.gate.update_every,
+    )
 
     if vis and cfg.port is not None:
         server = get_server(port=cfg.port)
@@ -337,6 +348,8 @@ def init_model_from_tracks(
     cluster_init_type: str,
     coefs_type: str,
     coefs_sigma: float,
+    enable_motion_gate: bool = False,
+    gate_temperature: float = 1.0,
     vis: bool = False,
     port: int | None = None,
 ):
@@ -354,7 +367,9 @@ def init_model_from_tracks(
     motion_bases, motion_coefs, tracks_3d, cluster_ids = init_motion_params_with_procrustes(
         tracks_3d, num_motion_bases, rot_type, cano_t,
         cluster_init_type=cluster_init_type, bases_type=bases_type, num_fine_bases=num_fine_bases,
-        coefs_type=coefs_type, coefs_sigma=coefs_sigma, vis=vis, port=port,
+        coefs_type=coefs_type, coefs_sigma=coefs_sigma,
+        enable_motion_gate=enable_motion_gate, gate_temperature=gate_temperature,
+        vis=vis, port=port,
     )
     motion_bases = motion_bases.to(device)
 

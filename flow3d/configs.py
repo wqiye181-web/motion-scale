@@ -1,5 +1,5 @@
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 import tyro
 import yaml
@@ -46,6 +46,8 @@ class MotionLRConfig:
     coarse_transls: float = 1.6e-4
     fine_rots: float = 1.6e-4
     fine_transls: float = 1.6e-4
+    gate_thresholds: float = 1e-4
+    gate_log_temperature: float = 1e-4
 
 
 @dataclass
@@ -92,7 +94,20 @@ class LossesConfig:
     w_center_cano: float = 1.0
     w_center_coarse: float = 1.0
     w_coarse_align: float = 0.1
+    w_gate: float = 1e-3
     use_log_scale_var: bool = True
+
+
+@dataclass
+class MotionGateConfig:
+    """Motion Complexity-Guided Local Basis Gating (MC-LBG)."""
+
+    enabled: bool = False
+    temperature: float = 1.0
+    warmup_ratio: float = 0.5
+    update_every: int = 10
+    complexity_momentum: float = 0.9
+    log_metrics: bool = True
 
 
 @dataclass
@@ -146,6 +161,7 @@ class TrainConfig:
     optim: OptimConfig
     track: TrackConfig
     config: str
+    gate: MotionGateConfig = field(default_factory=MotionGateConfig)
 
     data: Any | None = None
     work_dir: str | None = None

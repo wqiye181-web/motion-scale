@@ -66,6 +66,46 @@ python run_training.py --config configs/davis/default.yaml --seq_name camel --ex
 
 Run `python run_training.py --help` to see all available options. Outputs (checkpoints, videos, TensorBoard logs) are saved to `<work_dir>/<exp_name>/`.
 
+### Motion Complexity-Guided Local Basis Gating (MC-LBG)
+
+`configs/davis/mc_lbg.yaml` enables a lightweight temporal gate on the local
+motion bases. The gate is initialized from the Procrustes rigid-fitting residual,
+kept at zero during the first half of initial alignment, and then trained jointly
+with the coarse and local motion fields.
+
+```bash
+python run_training.py --config configs/davis/mc_lbg.yaml --seq_name camel --exp_name mc_lbg
+```
+
+The original `configs/davis/default.yaml` leaves MC-LBG disabled, so the baseline
+behavior is unchanged. Relevant options are:
+
+```yaml
+gate:
+  enabled: true
+  temperature: 1.0
+  warmup_ratio: 0.5
+  update_every: 10
+  complexity_momentum: 0.9
+
+loss:
+  w_gate: 1.0e-3
+```
+
+TensorBoard records `gate/activation`, `gate/complexity`, `gate/threshold`,
+`gate/temperature`, and `train/motion_gate_loss`. At gate value zero, all fine
+rotations and translations reduce exactly to identity; at gate value one, the
+original MotionScale transform is recovered. New split clusters inherit the
+parent threshold and temperature.
+
+For checkpoint diagnostics:
+
+```bash
+python tools/analyze_motion_complexity.py \
+  --checkpoint outputs/davis/<run>/checkpoints/last.ckpt \
+  --output outputs/davis/<run>/motion_complexity
+```
+
 ---
 
 ## Interactive Rendering

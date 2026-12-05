@@ -236,6 +236,7 @@ class SceneModel(nn.Module):
             )
         if f"{prefix}motion_bases.params.fine_rots" in state_dict:
             motion_bases = ScalableMotionBases.init_from_state_dict(state_dict, prefix=f"{prefix}motion_bases.params.")
+            motion_bases.load_gate_state(state_dict, prefix=f"{prefix}motion_bases.")
         else:
             motion_bases = MotionBases.init_from_state_dict(state_dict, prefix=f"{prefix}motion_bases.params.")
 

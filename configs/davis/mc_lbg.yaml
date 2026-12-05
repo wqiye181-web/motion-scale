@@ -1,0 +1,23 @@
+# MotionScale with Motion Complexity-Guided Local Basis Gating (MC-LBG)
+work_dir: 'outputs/davis/'
+dataset: 'davis'
+data_dir: '/path/to/DAVIS/'
+
+data:
+  mask_type: "sam2_masks"
+  depth_type: "megasam"
+  camera_type: "megasam"
+  slam_type: "megasam/outputs_cvd"
+  track_2d_type: "cotracker3"
+  shadow_type: "sam2_shadows"
+
+gate:
+  enabled: true
+  temperature: 1.0
+  warmup_ratio: 0.5
+  update_every: 10
+  complexity_momentum: 0.9
+  log_metrics: true
+
+loss:
+  w_gate: 1.0e-3

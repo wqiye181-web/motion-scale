@@ -13,7 +13,7 @@ from pytorch_msssim import SSIM
 from torchmetrics.functional.image import structural_similarity_index_measure as ssim_fnc
 from torch.utils.tensorboard import SummaryWriter  # type: ignore
 
-from flow3d.configs import LossesConfig, OptimConfig, SceneLRConfig
+from flow3d.configs import LossesConfig, MotionGateConfig, OptimConfig, SceneLRConfig
 from flow3d.loss_utils import (
     compute_gradient_loss,
     compute_se3_smoothness_loss,
@@ -49,6 +49,7 @@ class Trainer:
         validate_every: int = 500,
         validate_video_every: int = 1000,
         validate_viewer_assets_every: int = 100,
+        gate_cfg: MotionGateConfig | None = None,
     ):
         self.device = device
         self.log_every = log_every
@@ -62,6 +63,7 @@ class Trainer:
         self.lr_cfg = lr_cfg
         self.losses_cfg = losses_cfg
         self.optim_cfg = optim_cfg
+        self.gate_cfg = gate_cfg or MotionGateConfig()
 
         self.reset_opacity_every = (
             self.optim_cfg.reset_opacity_every_n_controls * self.optim_cfg.control_every
@@ -122,6 +124,49 @@ class Trainer:
             return
         optimize = any(start <= self.epoch < end for start, end in self.pose_optimize_intervals)
         self.set_pose_grad(optimize)
+
+    def _update_motion_gate_complexity(
+        self,
+        full_positions: torch.Tensor,
+        ts: torch.Tensor,
+    ):
+        bases = self.model.motion_bases
+        if not getattr(bases, "gate_enabled", False):
+            return
+        if not bool(bases.gate_active.item()):
+            return
+        if full_positions.shape[0] != ts.shape[0]:
+            raise ValueError(
+                f"Expected {ts.shape[0]} sets of poses, got {full_positions.shape[0]}."
+            )
+        num_fg = self.model.num_fg_gaussians
+        bases.update_gate_complexity_from_poses(
+            full_positions=full_positions[:, :num_fg].transpose(0, 1),
+            ts=ts,
+            fg_means=self.model.fg.params["means"],
+            coefs=self.model.fg.get_coefs(),
+            cluster_ids=self.model.fg.get_cluster_ids(),
+            momentum=self.gate_cfg.complexity_momentum,
+        )
+
+    def _motion_gate_stats(self, ts: torch.Tensor) -> dict[str, float]:
+        bases = self.model.motion_bases
+        if not getattr(bases, "gate_enabled", False):
+            return {}
+        if not self.gate_cfg.log_metrics:
+            return {}
+        gates = bases.get_gate_values(ts, active_only=False)
+        temperatures = torch.exp(
+            bases.params["gate_log_temperature"].clamp(-6.0, 4.0)
+        )
+        return {
+            "gate/activation": gates.mean().item(),
+            "gate/activation_max": gates.max().item(),
+            "gate/activation_min": gates.min().item(),
+            "gate/complexity": bases.gate_complexity[:, ts].mean().item(),
+            "gate/threshold": bases.params["gate_thresholds"].mean().item(),
+            "gate/temperature": temperatures.mean().item(),
+        }
 
     def save_checkpoint(self, path: str):
         model_dict = self.model.state_dict()
@@ -431,6 +476,10 @@ class Trainer:
         target_means, _ = self.model.compute_poses_all(target_ts_vec) if not fg_only else self.model.compute_poses_fg(target_ts_vec)
         target_means = target_means.transpose(0, 1)
         target_mean_list = target_means.split(N)  # (N, G, 3) x B
+        self._update_motion_gate_complexity(
+            target_means.transpose(0, 1),
+            target_ts_vec,
+        )
         num_frames = self.model.num_frames
 
         loss = 0.0
@@ -563,6 +612,12 @@ class Trainer:
             )
             loss += bases_reg_loss * 0.5
 
+        motion_gate_loss = torch.tensor(0.0, device=device)
+        gate_ts = torch.unique(torch.cat([ts, target_ts_vec]))
+        if getattr(self.model.motion_bases, "gate_enabled", False):
+            motion_gate_loss = self.model.motion_bases.gate_sparsity_loss(gate_ts)
+            loss += motion_gate_loss * self.losses_cfg.w_gate
+
         ## Rigidity loss
         rigid_body_loss = torch.tensor(0.0, device=device)
         if self.knn_idx is not None and self.rigid_weights is not None:
@@ -583,7 +638,9 @@ class Trainer:
             "loss_coarse_align": loss_coarse_align.item(),
             "rigid_body_loss": rigid_body_loss.item(),
             "bases_reg_loss": bases_reg_loss.item(),
+            "motion_gate_loss": motion_gate_loss.item(),
         }
+        stats.update(self._motion_gate_stats(gate_ts))
 
         return loss, stats, num_rays_per_step, num_rays_per_sec
 
@@ -649,6 +706,10 @@ class Trainer:
         target_means, _ = self.model.compute_poses_all(target_ts_vec)
         target_means = target_means.transpose(0, 1)
         target_mean_list = target_means.split(N)  # (N, G, 3) x B
+        self._update_motion_gate_complexity(
+            target_means.transpose(0, 1),
+            target_ts_vec,
+        )
         num_frames = self.model.num_frames
 
         loss = 0.0
@@ -926,6 +987,12 @@ class Trainer:
             )
             loss += loss_center_cano * self.losses_cfg.w_center_cano
 
+        motion_gate_loss = torch.tensor(0.0, device=device)
+        gate_ts = torch.unique(torch.cat([ts, target_ts_vec]))
+        if getattr(self.model.motion_bases, "gate_enabled", False):
+            motion_gate_loss = self.model.motion_bases.gate_sparsity_loss(gate_ts)
+            loss += motion_gate_loss * self.losses_cfg.w_gate
+
         ## Align coarse transformed gaussian means
         num_fg = self.model.num_fg_gaussians
         positions = means.transpose(0, 1)[:num_fg].detach()
@@ -957,10 +1024,12 @@ class Trainer:
             "train/z_accel_loss": z_accel_loss.item(),
             "train/loss_center_cano": loss_center_cano.item(),
             "train/loss_coarse_align": loss_coarse_align.item(),
+            "train/motion_gate_loss": motion_gate_loss.item(),
             "train/num_gaussians": self.model.num_gaussians,
             "train/num_fg_gaussians": self.model.num_fg_gaussians,
             "train/num_bg_gaussians": self.model.num_bg_gaussians,
         }
+        stats.update(self._motion_gate_stats(gate_ts))
 
         # Compute metrics.
         with torch.no_grad():
@@ -1227,6 +1296,7 @@ class Trainer:
             # check each cluster
             should_clus_split = cluster_ids.new_zeros(num_clus).bool()
             num_clus_new = num_clus
+            new_cluster_parents = {}
             means, _ = self.model.compute_poses_fg(
                 torch.arange(max(num_frames - cfg.clustering_window_size, 0), num_frames)
             )
@@ -1304,6 +1374,7 @@ class Trainer:
                             if id >= 0:
                                 mask = ids_in_cluster[point_labels == id]
                                 cluster_ids[mask] = num_clus_new
+                                new_cluster_parents[num_clus_new] = int(clus_id.item())
                                 num_clus_new += 1
 
                         # should_clus_split for later update
@@ -1319,6 +1390,11 @@ class Trainer:
             num_new_bases = num_clus_new - num_clus
             if num_new_bases > 0:
                 # initialize new cluster parameters
+                gate_parent_ids = torch.tensor(
+                    [new_cluster_parents[i] for i in range(num_clus, num_clus_new)],
+                    device=cluster_ids.device,
+                    dtype=torch.long,
+                )
                 new_bases, new_coefs = init_motion_params_for_split(
                     self.model,
                     torch.arange(num_clus, num_clus_new),
@@ -1326,6 +1402,7 @@ class Trainer:
                     # add cluster_method
                     coefs_type=self.optim_cfg.coefs_type,
                     coefs_sigma=self.optim_cfg.coefs_sigma,
+                    gate_parent_ids=gate_parent_ids,
                 )
 
                 # update fg coefs
