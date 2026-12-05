@@ -222,7 +222,10 @@ def main():
             trainer.save_checkpoint(f"{cfg.work_dir}/checkpoints/epoch_{epoch:04d}.ckpt")
 
         if validator is not None:
-            if (epoch + 1) % cfg.save_videos_every == 0:
+            if (
+                (epoch + 1) % cfg.save_videos_every == 0
+                or (epoch + 1) == num_epochs
+            ):
                 validator.save_train_videos(epoch)
             if (epoch + 1) % cfg.eval_every == 0 and (epoch + 1) > num_epochs - cfg.eval_last_n_epochs:
                 eval_logs = validator.eval_metrics()
