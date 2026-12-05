@@ -209,7 +209,7 @@ class Validator:
             results_dir = osp.join(self.save_dir, "results", "rgb")
             os.makedirs(results_dir, exist_ok=True)
             iio.imwrite(
-                osp.join(results_dir, f"{frame_name}.jpg"),
+                osp.join(results_dir, f"{frame_name}.png"),
                 (rendered["img"][0].cpu().numpy() * 255).astype(np.uint8),
             )
 
@@ -220,7 +220,7 @@ class Validator:
             blend_img[invalid_mask] = 0.5 * blend_img[invalid_mask] + 0.5 * mask_color
             results_dir = osp.join(self.save_dir, "results", "masked_rgb")
             os.makedirs(results_dir, exist_ok=True)
-            iio.imwrite(osp.join(results_dir, f"{frame_name}.jpg"), (blend_img.numpy() * 255).astype(np.uint8))
+            iio.imwrite(osp.join(results_dir, f"{frame_name}.png"), (blend_img.numpy() * 255).astype(np.uint8))
 
         return {
             "val/psnr": self.psnr_metric.compute(),

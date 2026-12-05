@@ -206,6 +206,7 @@ class TrainConfig:
     save_more_ckpts: bool = False
     eval_every: int = 10
     eval_last_n_epochs: int = 100
+    official_eval_nvs: bool = False
     prop_fg_only: bool = False
 
     @classmethod
@@ -239,10 +240,18 @@ class TrainConfig:
             raise ValueError(f"Dataset '{dataset_type}' not recognized in registry.")
 
         data_class = DATASET_REGISTRY[dataset_type]
-        cfg.data = data_class(
-            root_dir=scene_config["data_dir"],
-            seq_name=scene_config["seq_name"],
-        )
+        if dataset_type == "iphone":
+            cfg.data = data_class(
+                data_dir=os.path.join(
+                    scene_config["data_dir"],
+                    scene_config["seq_name"],
+                )
+            )
+        else:
+            cfg.data = data_class(
+                root_dir=scene_config["data_dir"],
+                seq_name=scene_config["seq_name"],
+            )
 
         # Merge remaining YAML fields into cfg.
         merge_configs(cfg, scene_config)

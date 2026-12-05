@@ -1,0 +1,28 @@
+# Official-protocol DyCheck/iPhone audit run for the paper-windmill sequence.
+work_dir: '/data/wqy/motion-scale-runs-audit/'
+dataset: 'iphone'
+data_dir: '/data/wqy/datasets/DyCheck/extracted/'
+seq_name: 'paper-windmill'
+
+data:
+  split: "train"
+  depth_type: "depth_anything_colmap"
+  camera_type: "refined"
+  use_median_filter: false
+  num_targets_per_frame: 4
+  load_from_cache: false
+
+gate:
+  enabled: true
+  temperature: 1.0
+  warmup_ratio: 0.5
+  update_every: 10
+  complexity_momentum: 0.9
+  log_metrics: true
+
+loss:
+  w_gate: 1.0e-3
+
+official_eval_nvs: true
+eval_every: 50
+eval_last_n_epochs: 100

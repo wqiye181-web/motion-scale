@@ -227,6 +227,14 @@ def main():
             if (epoch + 1) % cfg.eval_every == 0 and (epoch + 1) > num_epochs - cfg.eval_last_n_epochs:
                 eval_logs = validator.eval_metrics()
                 trainer.log_dict({f"eval/{k}": v for k, v in eval_logs.items()})
+            if (
+                cfg.official_eval_nvs
+                and (epoch + 1) == num_epochs
+                and val_img_dataset is not None
+            ):
+                official_logs = validator.validate_imgs() or {}
+                eval_logs = {**eval_logs, **official_logs}
+                trainer.log_dict(official_logs)
 
         # adaptive control
         trainer.control_step(epoch)
