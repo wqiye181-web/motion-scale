@@ -477,7 +477,7 @@ class Trainer:
         target_means = target_means.transpose(0, 1)
         target_mean_list = target_means.split(N)  # (N, G, 3) x B
         self._update_motion_gate_complexity(
-            target_means.transpose(0, 1),
+            target_means,
             target_ts_vec,
         )
         num_frames = self.model.num_frames
@@ -707,7 +707,7 @@ class Trainer:
         target_means = target_means.transpose(0, 1)
         target_mean_list = target_means.split(N)  # (N, G, 3) x B
         self._update_motion_gate_complexity(
-            target_means.transpose(0, 1),
+            target_means,
             target_ts_vec,
         )
         num_frames = self.model.num_frames
