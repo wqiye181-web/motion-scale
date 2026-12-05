@@ -184,7 +184,16 @@ class Validator:
                 torch.ones_like(fg_mask)[None],
             )
             W, H = img_wh = img[0].shape[-2::-1]
-            rendered = self.model.render(t, w2c, K, img_wh, return_depth=True)
+            # Validation cameras are held-out cameras. Do not let learned
+            # training-camera parameters override the provided val w2c.
+            rendered = self.model.render(
+                t,
+                w2c,
+                K,
+                img_wh,
+                return_depth=True,
+                use_learned_poses=False,
+            )
 
             # Compute metrics.
             valid_mask *= covisible_mask

@@ -1,0 +1,20 @@
+# Baseline for the official-protocol DyCheck/iPhone audit.
+work_dir: '/data/wqy/motion-scale-runs-audit/'
+dataset: 'iphone'
+data_dir: '/data/wqy/datasets/DyCheck/extracted/'
+seq_name: 'paper-windmill'
+
+data:
+  split: "train"
+  depth_type: "depth_anything_colmap"
+  camera_type: "refined"
+  use_median_filter: false
+  num_targets_per_frame: 4
+  load_from_cache: false
+
+gate:
+  enabled: false
+
+official_eval_nvs: true
+eval_every: 50
+eval_last_n_epochs: 100

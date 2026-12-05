@@ -93,6 +93,10 @@ class iPhoneDataset(BaseDataset):
         self.num_targets_per_frame = num_targets_per_frame
         self.scene_norm_dict = scene_norm_dict
         self.load_from_cache = load_from_cache
+        # MotionScale's progressive sampler expects this attribute on every
+        # dataset. The official iPhone/DyCheck input does not provide shadows.
+        self.shadows = None
+        self.normals = None
         self.cache_dir = osp.join(data_dir, "flow3d_preprocessed", "cache")
         os.makedirs(self.cache_dir, exist_ok=True)
 
@@ -660,6 +664,143 @@ class iPhoneDataset(BaseDataset):
             filtered_confidences,
             filtered_track_colors,
         )
+
+    def sample_bkgd_points(
+        self,
+        num_samples: int | None = None,
+        start: int = 0,
+        end: int = -1,
+        sample_stride: int = 1,
+        bg_input: torch.Tensor | None = None,
+        use_kf_tstamps: bool = False,
+        stride: int = 1,
+        down_rate: int | None = None,
+        min_per_frame: int = 64,
+        erode_radius: int = 3,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sample background points with MotionScale's progressive interface.
+
+        The iPhone dataset has a binary foreground mask and a separate validity
+        mask. This mirrors ``CasualDataset.sample_bkgd_points`` while preserving
+        those dataset-specific mask semantics.
+        """
+        assert erode_radius % 2 == 1
+        if end == -1:
+            end = self.num_frames
+
+        H, W = self.imgs.shape[1:3]
+        grid = torch.stack(
+            torch.meshgrid(
+                torch.arange(W, dtype=torch.float32),
+                torch.arange(H, dtype=torch.float32),
+                indexing="xy",
+            ),
+            dim=-1,
+        )
+        grid_mask = torch.zeros((H, W), dtype=torch.bool)
+        grid_mask[::sample_stride, ::sample_stride] = True
+
+        if use_kf_tstamps:
+            query_idcs = self.keyframe_idcs.tolist()
+        else:
+            query_idcs = list(range(start, end, stride))
+
+        if bg_input is not None:
+            num_existing = bg_input.shape[0]
+            bg_points = bg_input.clone().float()
+            bg_normals = torch.zeros((num_existing, 3), dtype=torch.float32)
+            bg_colors = torch.zeros((num_existing, 3), dtype=torch.float32)
+        else:
+            num_existing = 0
+            bg_points = torch.empty((0, 3), dtype=torch.float32)
+            bg_normals = torch.empty((0, 3), dtype=torch.float32)
+            bg_colors = torch.empty((0, 3), dtype=torch.float32)
+
+        for query_idx in tqdm(query_idcs, desc="Sampling bkgd points", leave=False):
+            img = self.imgs[query_idx]
+            depth = self.depths[query_idx]
+            bool_mask = (
+                (1.0 - self.masks[query_idx])
+                * self.valid_masks[query_idx]
+                * (depth > 0)
+            ).to(torch.bool)
+            w2c = self.w2cs[query_idx]
+            K = self.Ks[query_idx]
+
+            if len(bg_points) > 0:
+                bg_points_3d = torch.einsum(
+                    "ij,pj->pi",
+                    w2c[:3],
+                    F.pad(bg_points, (0, 1), value=1.0),
+                )
+                bg_points_2d = torch.einsum("ij,pj->pi", K, bg_points_3d)
+                bg_points_2d = bg_points_2d[..., :2] / torch.clamp(
+                    bg_points_2d[..., 2:], min=1e-6
+                )
+                u, v = bg_points_2d[:, 0], bg_points_2d[:, 1]
+                visible = (
+                    (bg_points_3d[:, 2] > 0)
+                    & (u >= 0)
+                    & (u < W)
+                    & (v >= 0)
+                    & (v < H)
+                )
+                u, v = u[visible], v[visible]
+                empty_mask = torch.ones((H, W), dtype=torch.bool)
+                empty_mask[v.long(), u.long()] = False
+                bool_mask &= empty_mask
+                bool_mask = -F.max_pool2d(
+                    -bool_mask[None, None].float(),
+                    kernel_size=erode_radius,
+                    stride=1,
+                    padding=erode_radius // 2,
+                )
+                bool_mask = bool_mask[0, 0].bool()
+
+            bool_mask &= grid_mask
+            if bool_mask.sum() < min_per_frame:
+                guru.debug(f"skipping {query_idx=}")
+                continue
+
+            points = (
+                torch.einsum(
+                    "ij,pj->pi",
+                    torch.linalg.inv(K),
+                    F.pad(grid[bool_mask], (0, 1), value=1.0),
+                )
+                * depth[bool_mask][:, None]
+            )
+            points = torch.einsum(
+                "ij,pj->pi",
+                torch.linalg.inv(w2c)[:3],
+                F.pad(points, (0, 1), value=1.0),
+            )
+            if self.normals is not None:
+                point_normals = self.normals[query_idx][bool_mask]
+            else:
+                point_normals = normal_from_depth_image(depth, K, w2c)[bool_mask]
+            point_colors = img[bool_mask]
+
+            bg_points = torch.cat([bg_points, points], dim=0)
+            bg_normals = torch.cat([bg_normals, point_normals], dim=0)
+            bg_colors = torch.cat([bg_colors, point_colors], dim=0)
+            guru.debug(f"{query_idx=} {points.shape=}")
+
+        if bg_input is not None:
+            bg_points = bg_points[num_existing:]
+            bg_normals = bg_normals[num_existing:]
+            bg_colors = bg_colors[num_existing:]
+
+        if num_samples is None and down_rate is not None:
+            num_samples = max(1, len(bg_points) // down_rate)
+        if num_samples is not None and len(bg_points) > num_samples:
+            sel_idcs = np.random.choice(len(bg_points), num_samples, replace=False)
+            bg_points = bg_points[sel_idcs]
+            bg_normals = bg_normals[sel_idcs]
+            bg_colors = bg_colors[sel_idcs]
+
+        return bg_points, bg_normals, bg_colors
 
     def get_bkgd_points(
         self, num_samples: int, **kwargs
