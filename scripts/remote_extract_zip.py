@@ -120,6 +120,9 @@ def main() -> None:
         ]
         if not members:
             raise RuntimeError("No files matched the requested patterns")
+        # The central directory is not guaranteed to follow local header order.
+        # Sorting minimizes repeated range downloads on large archives.
+        members.sort(key=lambda info: info.header_offset)
         print(f"selected {len(members)} files from {len(archive.infolist())} entries")
         for info in tqdm(members, desc="extracting remote ZIP"):
             relative = Path(info.filename)
