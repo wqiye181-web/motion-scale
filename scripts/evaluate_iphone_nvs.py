@@ -80,10 +80,17 @@ def main() -> None:
     results = {}
     for seq_name in args.seq_names:
         seq_data_dir = args.data_dir / seq_name
-        seq_result_dir = args.result_dir / seq_name / "results"
-        if not seq_result_dir.exists():
-            seq_result_dir = args.result_dir / seq_name
-        if not seq_result_dir.exists():
+        result_candidates = (
+            args.result_dir / seq_name / "results",
+            args.result_dir / "results",
+            args.result_dir / seq_name,
+            args.result_dir,
+        )
+        seq_result_dir = next(
+            (candidate for candidate in result_candidates if candidate.exists()),
+            None,
+        )
+        if seq_result_dir is None:
             raise FileNotFoundError(f"Missing result directory for {seq_name}")
         metrics = evaluate_sequence(seq_data_dir, seq_result_dir)
         results[seq_name] = metrics
