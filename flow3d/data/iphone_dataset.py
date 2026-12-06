@@ -1066,7 +1066,12 @@ class iPhoneDatasetVideoView(Dataset):
             "Ks": self.dataset.Ks[index],
             "imgs": self.dataset.imgs[index],
             "depths": self.dataset.depths[index],
+            "valid_masks": self.dataset.valid_masks[index],
             "masks": self.dataset.masks[index],
+            "fg_masks": self.dataset.masks[index],
+            "depth_masks": (
+                self.dataset.valid_masks[index] * (self.dataset.depths[index] > 0)
+            ).float(),
         }
 
 
